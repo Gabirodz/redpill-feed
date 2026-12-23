@@ -1,0 +1,6 @@
+.dart_tool/
+build/
+*.pem
+*.key
+root-payload.json
+approval-payload.json

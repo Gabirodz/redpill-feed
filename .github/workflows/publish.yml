@@ -1,0 +1,202 @@
+name: Update RedPill Release Feed
+
+on:
+  schedule:
+    # Refresh every 6 hours to renew bounded feed freshness (< 14 days) for an
+    # independently approved inventory. New or changed deployments fail closed
+    # until an offline-signed signed/approval.json is
+    # committed.
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      bootstrap_initial:
+        description: 'Explicit first-publication bootstrap (ONLY when no previous feed exists; requires offline-signed approval.json)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: redpill-feed
+  cancel-in-progress: false
+
+jobs:
+  # Job 1: Untrusted upstream discovery and candidate staging.
+  # Minimal permissions (contents: read only); NO access to signing keys or
+  # GitHub Pages deployment tokens.
+  discover-and-stage:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      ready: ${{ steps.check_trust.outputs.ready }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Dart
+        uses: dart-lang/setup-dart@v1
+
+      - name: Verify committed Root and Independent Approval metadata exist
+        id: check_trust
+        run: |
+          if [ ! -f "signed/root.json" ]; then
+            echo "Root metadata signed/root.json is not yet provisioned."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          elif [ ! -f "signed/approval.json" ]; then
+            echo "Independent offline approval signed/approval.json is not yet provisioned."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install dependencies
+        if: steps.check_trust.outputs.ready == 'true'
+        run: dart pub get --enforce-lockfile
+
+      - name: Fetch previous signed feed baseline (fail-closed, no redirects)
+        if: steps.check_trust.outputs.ready == 'true'
+        run: |
+          mkdir -p build/redpill-feed
+          if [ "${{ inputs.bootstrap_initial }}" = "true" ]; then
+            echo "BASELINE_FLAG=--bootstrap-initial" >> "$GITHUB_ENV"
+          else
+            # Fail closed on HTTP error or unexpected redirect; missing network
+            # responses must NEVER trigger implicit bootstrap behavior (M2).
+            curl -fsS --proto '=https' --tlsv1.2 --max-redirs 0 \
+              -H 'Accept: application/json' \
+              "https://gabirodz.github.io/redpill-feed/v2/feed.json" \
+              -o build/redpill-feed/previous-feed.json
+            echo "BASELINE_FLAG=--previous-feed build/redpill-feed/previous-feed.json" >> "$GITHUB_ENV"
+          fi
+
+      - name: Collect the approved releases and check their proofs
+        if: steps.check_trust.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          dart run bin/redpill_release_feed.dart ingest \
+            --root signed/root.json \
+            --approval signed/approval.json \
+            ${BASELINE_FLAG} \
+            --recent-per-workload 2 \
+            --validity-days 7 \
+            --out-payload build/redpill-feed/feed-payload.json \
+            --out-report build/redpill-feed/change-report.md
+
+      - name: Upload candidate payload and review report
+        if: always() && steps.check_trust.outputs.ready == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: redpill-feed-candidate
+          path: |
+            build/redpill-feed/feed-payload.json
+            build/redpill-feed/previous-feed.json
+            build/redpill-feed/change-report.md
+          if-no-files-found: ignore
+
+  # Job 2: Isolated signing and publication boundary.
+  # Re-verifies Root, Independent Approval, authenticated baseline, and
+  # candidate payload BEFORE accessing REDPILL_FEED_SIGNER_PEM_B64.
+  sign-and-publish:
+    needs: discover-and-stage
+    if: needs.discover-and-stage.outputs.ready == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Dart
+        uses: dart-lang/setup-dart@v1
+
+      - name: Install dependencies
+        run: dart pub get --enforce-lockfile
+
+      - name: Download staged candidate artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: redpill-feed-candidate
+          path: build/redpill-feed
+
+      - name: Re-verify candidate against Root, Independent Approval, and Baseline
+        run: |
+          mkdir -p build/redpill-feed/v2
+          if [ "${{ inputs.bootstrap_initial }}" = "true" ]; then
+            BASELINE_FLAG="--bootstrap-initial"
+          else
+            test -f build/redpill-feed/previous-feed.json
+            BASELINE_FLAG="--previous-feed build/redpill-feed/previous-feed.json"
+          fi
+          dart run bin/redpill_release_feed.dart verify-root \
+            --envelope signed/root.json
+          dart run bin/redpill_release_feed.dart verify-approval \
+            --root signed/root.json \
+            --envelope signed/approval.json
+          dart run bin/redpill_release_feed.dart verify-candidate \
+            --root signed/root.json \
+            --approval signed/approval.json \
+            ${BASELINE_FLAG} \
+            --candidate-payload build/redpill-feed/feed-payload.json
+
+      - name: Sign verified candidate with narrowly delegated feed_signer key
+        env:
+          REDPILL_FEED_SIGNER_KEY_ID: ${{ vars.REDPILL_FEED_SIGNER_KEY_ID }}
+          REDPILL_FEED_SIGNER_PEM_B64: ${{ secrets.REDPILL_FEED_SIGNER_PEM_B64 }}
+        run: |
+          test -n "$REDPILL_FEED_SIGNER_KEY_ID"
+          test -n "$REDPILL_FEED_SIGNER_PEM_B64"
+          KEY_FILE="$(mktemp)"
+          chmod 600 "$KEY_FILE"
+          trap 'rm -f "$KEY_FILE"' EXIT
+          printf '%s' "$REDPILL_FEED_SIGNER_PEM_B64" | base64 -d > "$KEY_FILE"
+          dart run bin/redpill_release_feed.dart sign-envelope \
+            --payload build/redpill-feed/feed-payload.json \
+            --key-id "$REDPILL_FEED_SIGNER_KEY_ID" \
+            --priv-key "$KEY_FILE" \
+            --allow-ci-key \
+            --out build/redpill-feed/v2/feed.json
+
+      - name: Verify final publication bundle
+        run: |
+          cp signed/root.json build/redpill-feed/v2/root.json
+          cp signed/approval.json build/redpill-feed/v2/approval.json
+          if [ -f signed/reviewed.json ]; then
+            cp signed/reviewed.json build/redpill-feed/v2/reviewed.json
+          fi
+          dart run bin/redpill_release_feed.dart verify-root \
+            --envelope build/redpill-feed/v2/root.json
+          dart run bin/redpill_release_feed.dart verify-approval \
+            --root build/redpill-feed/v2/root.json \
+            --envelope build/redpill-feed/v2/approval.json
+          dart run bin/redpill_release_feed.dart verify-feed \
+            --root build/redpill-feed/v2/root.json \
+            --approval build/redpill-feed/v2/approval.json \
+            --envelope build/redpill-feed/v2/feed.json
+
+      - name: Stage static GitHub Pages bundle
+        run: |
+          mkdir -p _site/v2
+          cp build/redpill-feed/v2/root.json _site/v2/root.json
+          cp build/redpill-feed/v2/approval.json _site/v2/approval.json
+          cp build/redpill-feed/v2/feed.json _site/v2/feed.json
+          if [ -f build/redpill-feed/v2/reviewed.json ]; then
+            cp build/redpill-feed/v2/reviewed.json _site/v2/reviewed.json
+          fi
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
